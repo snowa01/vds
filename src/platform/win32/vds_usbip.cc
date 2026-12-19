@@ -655,11 +655,19 @@ struct VirtualPort::Impl : public std::enable_shared_from_this<Impl> {
   std::mutex demux_mutex;
   std::condition_variable demux_cv;
   std::deque<Frame> hid_in_queue;
+  struct PendingHidInUrb {
+    SOCKET client;
+    std::uint32_t seqnum;
+    std::size_t max_len;
+  };
+  std::deque<PendingHidInUrb> pending_hid_in_urbs;
   std::deque<Frame> feature_reply_queue;
   std::vector<std::uint8_t> mic_ring_buffer;
   bool mic_primed = false;
 
   void pipe_reader_loop();
+  bool send_hid_in_reply(const PendingHidInUrb &urb,
+                         std::span<const std::uint8_t> payload);
   bool wait_for_hid_in_frame(Frame &out, DWORD timeout_ms);
   bool wait_for_feature_reply(Frame &out, DWORD timeout_ms);
   std::vector<std::uint8_t> take_mic_bytes(std::size_t count);
@@ -923,6 +931,9 @@ private:
       if (stop_requested.load()) {
         return;
       }
+      const BOOL nodelay = TRUE;
+      setsockopt(client.get(), IPPROTO_TCP, TCP_NODELAY,
+                 reinterpret_cast<const char *>(&nodelay), sizeof(nodelay));
       handle_client(std::move(client));
     }
   }
@@ -1094,7 +1105,9 @@ void VirtualPort::Impl::handle_import_session(SOCKET client) {
   }
 
   attached = true;
-  auto cleanup_connection = [this]() noexcept {
+  const int prev_thread_prio = GetThreadPriority(GetCurrentThread());
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+  auto cleanup_connection = [this, prev_thread_prio]() noexcept {
     attached = false;
     try {
       std::lock_guard<std::mutex> guard(pacer_mutex);
@@ -1103,7 +1116,16 @@ void VirtualPort::Impl::handle_import_session(SOCKET client) {
       iso_in_next_due = {};
     } catch (...) {
     }
+    try {
+      std::lock_guard<std::mutex> lk(demux_mutex);
+      pending_hid_in_urbs.clear();
+      hid_in_queue.clear();
+    } catch (...) {
+    }
     DisconnectNamedPipe(pipe_server.get());
+    if (prev_thread_prio != THREAD_PRIORITY_ERROR_RETURN) {
+      SetThreadPriority(GetCurrentThread(), prev_thread_prio);
+    }
   };
 
   try {
@@ -1160,11 +1182,14 @@ void VirtualPort::Impl::handle_import_session(SOCKET client) {
           ntoh32(static_cast<std::uint32_t>(cmd.number_of_packets)));
 
       if (cmd.base.command == kCmdUnlink) {
-        // Best-effort: acknowledge unlink without tracking in-flight URBs
-        // individually. vDS's interrupt/iso endpoints are effectively
-        // always-pending polling loops, so an unlink just means "stop
-        // expecting a reply for that seqnum," which our per-request
-        // synchronous handling already satisfies.
+        // Remove any pending async HID_IN URB matching unlink_seqnum
+        // (wire-aliased to cmd.transfer_flags, already ntoh32-converted).
+        {
+          std::lock_guard<std::mutex> lk(demux_mutex);
+          std::erase_if(pending_hid_in_urbs, [&](const PendingHidInUrb &urb) {
+            return urb.seqnum == cmd.transfer_flags;
+          });
+        }
         UsbipRetUnlink unlink_reply{};
         unlink_reply.base.command = hton32(kRetUnlink);
         unlink_reply.base.seqnum = hton32(cmd.base.seqnum);
@@ -1275,7 +1300,28 @@ void VirtualPort::Impl::write_daemon_frame(
   vds::win::write_handle_frame(pipe, type, payload, "usbip-bridge", {});
 }
 
+bool VirtualPort::Impl::send_hid_in_reply(
+    const PendingHidInUrb &urb, std::span<const std::uint8_t> payload) {
+  const std::size_t len = std::min(payload.size(), urb.max_len);
+  UsbipRetSubmit ret{};
+  ret.base.command = hton32(kRetSubmit);
+  ret.base.seqnum = hton32(urb.seqnum);
+  ret.status = hton32(0);
+  ret.actual_length = hton32(static_cast<std::uint32_t>(len));
+  ret.start_frame = hton32(0);
+  ret.number_of_packets = hton32(0xffffffffU);
+  ret.error_count = hton32(0);
+  std::vector<std::uint8_t> buf(sizeof(ret) + len);
+  std::memcpy(buf.data(), &ret, sizeof(ret));
+  if (len > 0) {
+    std::memcpy(buf.data() + sizeof(ret), payload.data(), len);
+  }
+  std::lock_guard<std::mutex> send_guard(socket_send_mutex);
+  return send_exact(urb.client, buf.data(), buf.size());
+}
+
 void VirtualPort::Impl::pipe_reader_loop() {
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
   for (;;) {
     Frame frame;
     try {
@@ -1292,16 +1338,28 @@ void VirtualPort::Impl::pipe_reader_loop() {
       demux_cv.notify_all();
       return;
     }
+    if (frame.header.type == VDS_FRAME_USB_HID_IN) {
+      std::optional<PendingHidInUrb> async_urb;
+      {
+        std::lock_guard<std::mutex> lk(demux_mutex);
+        if (!pending_hid_in_urbs.empty()) {
+          async_urb = pending_hid_in_urbs.front();
+          pending_hid_in_urbs.pop_front();
+        } else {
+          hid_in_queue.push_back(std::move(frame));
+          if (hid_in_queue.size() > 8)
+            hid_in_queue.pop_front();
+        }
+      }
+      if (async_urb) {
+        send_hid_in_reply(*async_urb, frame.payload);
+        continue;
+      }
+      demux_cv.notify_all();
+      continue;
+    }
     std::lock_guard<std::mutex> lk(demux_mutex);
     switch (frame.header.type) {
-    case VDS_FRAME_USB_HID_IN:
-      hid_in_queue.push_back(std::move(frame));
-      // Bound the queue: if the HID_IN handler stalls (e.g. blocked on
-      // something else) we want to drop stale reports, not build
-      // unbounded latency.
-      if (hid_in_queue.size() > 8)
-        hid_in_queue.pop_front();
-      break;
     case VDS_FRAME_USB_FEATURE_REPLY:
       feature_reply_queue.push_back(std::move(frame));
       break;
@@ -1588,8 +1646,25 @@ bool VirtualPort::Impl::handle_cmd_submit(
     }
   } else if (cmd.base.ep == kEpHidIn && cmd.base.direction == kDirIn) {
     Frame frame;
-    if (wait_for_hid_in_frame(frame, 50)) {
-      reply_data = frame.payload;
+    bool have_frame = false;
+    {
+      std::lock_guard<std::mutex> lk(demux_mutex);
+      if (!hid_in_queue.empty()) {
+        frame = std::move(hid_in_queue.front());
+        hid_in_queue.pop_front();
+        have_frame = true;
+      } else {
+        pending_hid_in_urbs.push_back(PendingHidInUrb{
+            client,
+            cmd.base.seqnum,
+            static_cast<std::size_t>(
+                std::max<std::int32_t>(0, cmd.transfer_buffer_length)),
+        });
+        return true; // Complete asynchronously in pipe_reader_loop() without blocking audio!
+      }
+    }
+    if (have_frame) {
+      reply_data = std::move(frame.payload);
     }
     ret.status = 0;
   } else if (cmd.base.ep == kEpHidOut && cmd.base.direction == kDirOut) {
@@ -1753,23 +1828,24 @@ bool VirtualPort::Impl::handle_cmd_submit(
     return true;
   }
 
+  const std::size_t iso_bytes =
+      cmd.number_of_packets > 0
+          ? reply_iso.size() * sizeof(UsbipIsoPacketDescriptor)
+          : 0;
+  std::vector<std::uint8_t> combined(sizeof(ret) + reply_data.size() +
+                                     iso_bytes);
+  std::memcpy(combined.data(), &ret, sizeof(ret));
+  if (!reply_data.empty()) {
+    std::memcpy(combined.data() + sizeof(ret), reply_data.data(),
+                reply_data.size());
+  }
+  if (iso_bytes > 0) {
+    std::memcpy(combined.data() + sizeof(ret) + reply_data.size(),
+                reply_iso.data(), iso_bytes);
+  }
   std::lock_guard<std::mutex> send_guard(socket_send_mutex);
-  if (!send_exact(client, &ret, sizeof(ret))) {
+  if (!send_exact(client, combined.data(), combined.size())) {
     return false;
-  }
-  if (!reply_data.empty() &&
-      !send_exact(client, reply_data.data(), reply_data.size())) {
-    return false;
-  }
-  if (cmd.number_of_packets > 0) {
-    // reply_iso was already built above (needed early so the RET_SUBMIT
-    // header's actual_length could be the sum of these packets' actual
-    // lengths). Just send it here.
-    if (!reply_iso.empty() &&
-        !send_exact(client, reply_iso.data(),
-                    reply_iso.size() * sizeof(UsbipIsoPacketDescriptor))) {
-      return false;
-    }
   }
   return true;
 }
