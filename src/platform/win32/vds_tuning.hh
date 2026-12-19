@@ -5,7 +5,7 @@
 #include <string_view>
 
 namespace vds::win::tuning {
-inline std::atomic<int> gain_percent{145};
+inline std::atomic<int> gain_percent{100};
 
 inline int parse_gain(std::string_view text) {
   int value = -1;
