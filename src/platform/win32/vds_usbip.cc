@@ -1016,6 +1016,7 @@ void VirtualPort::Impl::iso_pacer_loop() {
   // clumps -- the same reason vdsd's audio flush loop uses its
   // HighResolutionSleeper. Scoped to this thread's lifetime.
   const bool high_res = timeBeginPeriod(1) == TIMERR_NOERROR;
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
   std::unique_lock<std::mutex> lk(pacer_mutex);
   while (!stop_requested.load()) {
     if (paced_replies.empty()) {

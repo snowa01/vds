@@ -68,9 +68,9 @@ constexpr const char *kWindowsHidHideProviderUnavailable =
     "HidHide is not installed or HidHideCLI.exe is unavailable";
 constexpr DWORD kDeviceShareMode =
     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-constexpr std::size_t kMaxPendingAudioChunks = 12;
+constexpr std::size_t kMaxPendingAudioChunks = 48;
 constexpr std::size_t kAudioLowWatermarkChunks = 0;
-constexpr std::size_t kAudioHighWatermarkChunks = 8;
+constexpr std::size_t kAudioHighWatermarkChunks = 28;
 constexpr std::size_t kWindowsPcmWindowFrames = vds::kPcmWindowFrames;
 constexpr auto kAudioOutputBaseInterval = std::chrono::microseconds(
     (static_cast<std::int64_t>(kWindowsPcmWindowFrames) * 1000000 +
@@ -78,7 +78,7 @@ constexpr auto kAudioOutputBaseInterval = std::chrono::microseconds(
     VDS_AUDIO_SAMPLE_RATE);
 constexpr auto kAudioUnderflowKeepaliveDelay = std::chrono::milliseconds(25);
 constexpr auto kAudioLowWatermarkPaceDelay = std::chrono::microseconds(0);
-constexpr auto kAudioHighWatermarkCatchupDelay = std::chrono::microseconds(0);
+constexpr auto kAudioHighWatermarkCatchupDelay = std::chrono::microseconds(600);
 constexpr auto kBridgeOpenRetryDelay = std::chrono::milliseconds(1000);
 constexpr auto kBridgeWorkerFailureRetryDelay = std::chrono::milliseconds(1000);
 constexpr auto kAudioFlushIdleSleep = std::chrono::milliseconds(2);
