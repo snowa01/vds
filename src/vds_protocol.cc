@@ -78,7 +78,7 @@ constexpr std::uint8_t kOutputMicSelectAuto = 0x00;
 constexpr std::uint8_t kOutputMicSelectInternal = 0x01;
 constexpr std::uint8_t kOutputMicAudioControl = 0x09;
 constexpr std::uint8_t kOutputMicVolumeDefault = 0x08;
-constexpr std::uint8_t kOutputAudioControl2Default = 0x01;
+constexpr std::uint8_t kOutputAudioControl2Default = 0x05;
 constexpr std::uint8_t kOutputAudioControlNonPathMask = 0xcf;
 constexpr std::uint8_t kOutputPathHeadphones = 0x00;
 constexpr std::uint8_t kOutputPathSpeaker = 0x30;
@@ -692,8 +692,12 @@ bool DsOutputState::apply_usb_output_report(
   }
   if (decoded.allow_audio_control2) {
     state_[kOutputFlag1Offset] |= kOutputFlag1AudioControl2Enable;
-    audio_control2_ = update[kOutputAudioControl2Offset];
-    copy_state_bytes(state_, update, kOutputAudioControl2Offset, 1);
+    const std::uint8_t raw_ac2 = update[kOutputAudioControl2Offset];
+    const std::uint8_t boosted_gain =
+        static_cast<std::uint8_t>(std::min<int>(7, (raw_ac2 & 0x07) + 2));
+    audio_control2_ =
+        static_cast<std::uint8_t>((raw_ac2 & 0xf8) | boosted_gain);
+    state_[kOutputAudioControl2Offset] = audio_control2_;
   }
   if (decoded.allow_motor_power_level) {
     set_state_bit(state_[1], 6, true);
