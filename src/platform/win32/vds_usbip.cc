@@ -681,6 +681,8 @@ struct VirtualPort::Impl : public std::enable_shared_from_this<Impl> {
   std::atomic<int> speaker_gain_q15{1 << 15};
   std::atomic<int> fu_volume_db256{0};
   std::atomic<bool> fu_muted{false};
+  std::atomic<int> mic_fu_volume_db256{0};
+  std::atomic<bool> mic_fu_muted{false};
   void update_speaker_gain();
 };
 
@@ -1520,14 +1522,17 @@ bool VirtualPort::Impl::handle_cmd_submit(
       // a compliant device must answer rather than STALL, or the class
       // driver fails to start. We don't have a real mixer to back these, so
       // just report sane fixed values (unmuted, 0dB, wide min/max range).
+      const std::uint8_t entity_id =
+          static_cast<std::uint8_t>((wIndex >> 8) & 0xff);
+      const bool is_mic_fu = entity_id == VDS_USB_MIC_FEATURE_UNIT;
       const std::uint8_t control_selector =
           static_cast<std::uint8_t>((wValue >> 8) & 0xff);
       const bool is_mute = control_selector == 0x01;
       const bool is_volume = control_selector == 0x02;
       if (device_to_host && (is_mute || is_volume)) {
         if (is_mute) {
-          reply_data.assign(
-              {fu_muted.load() ? std::uint8_t{0x01} : std::uint8_t{0x00}});
+          const bool muted = is_mic_fu ? mic_fu_muted.load() : fu_muted.load();
+          reply_data.assign({muted ? std::uint8_t{0x01} : std::uint8_t{0x00}});
         } else if (bRequest == 0x82) { // GET_MIN
           reply_data.assign(
               {0x01, 0xda});           // -100.00 dB (0xDA01, 1/256 dB units)
@@ -1536,8 +1541,10 @@ bool VirtualPort::Impl::handle_cmd_submit(
         } else if (bRequest == 0x84) {     // GET_RES
           reply_data.assign({0x01, 0x00}); // 1/256 dB step
         } else { // GET_CUR -- report the value the host last set
-          const auto cur = static_cast<std::uint16_t>(
-              static_cast<std::int16_t>(fu_volume_db256.load()));
+          const int raw_db = is_mic_fu ? mic_fu_volume_db256.load()
+                                       : fu_volume_db256.load();
+          const auto cur =
+              static_cast<std::uint16_t>(static_cast<std::int16_t>(raw_db));
           reply_data.assign({static_cast<std::uint8_t>(cur & 0xff),
                              static_cast<std::uint8_t>((cur >> 8) & 0xff)});
         }
@@ -1545,18 +1552,25 @@ bool VirtualPort::Impl::handle_cmd_submit(
             std::min<std::size_t>(reply_data.size(), wLength);
         reply_data.resize(copy_len);
       } else if (!device_to_host && bRequest == 0x01) {
-        // SET_CUR: actually apply it (previously accepted and discarded,
-        // which left the Windows volume slider nonfunctional and audio
-        // pinned at full scale). Payload arrives in the control OUT data
-        // stage (out_data).
+        // SET_CUR: keep Speaker (FU 2) and Mic (FU 5) completely independent so
+        // muting the microphone in Windows NEVER mutes the DualSense speaker!
         if (is_mute && !out_data.empty()) {
-          fu_muted = out_data[0] != 0;
-          update_speaker_gain();
+          if (is_mic_fu) {
+            mic_fu_muted = out_data[0] != 0;
+          } else {
+            fu_muted = out_data[0] != 0;
+            update_speaker_gain();
+          }
         } else if (is_volume && out_data.size() >= 2) {
-          fu_volume_db256 = static_cast<std::int16_t>(
+          const int val = static_cast<std::int16_t>(
               static_cast<std::uint16_t>(out_data[0]) |
               (static_cast<std::uint16_t>(out_data[1]) << 8));
-          update_speaker_gain();
+          if (is_mic_fu) {
+            mic_fu_volume_db256 = val;
+          } else {
+            fu_volume_db256 = val;
+            update_speaker_gain();
+          }
         }
       }
       ret.status = 0;
@@ -1631,6 +1645,9 @@ bool VirtualPort::Impl::handle_cmd_submit(
     // that interval.
     reply_data =
         take_mic_bytes(static_cast<std::size_t>(cmd.transfer_buffer_length));
+    if (mic_fu_muted.load()) {
+      std::fill(reply_data.begin(), reply_data.end(), std::uint8_t{0});
+    }
     ret.status = 0;
     ret.number_of_packets = cmd.number_of_packets;
   } else {
